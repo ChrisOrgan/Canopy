@@ -312,8 +312,7 @@ pub fn convergence(runs: &[Fabric], names: &[String]) -> crate::mcmc::Report {
                 id: n.id,
                 n_taxa: n.taxa.len(),
                 tip: crate::varrates::tip_name(&runs[0].taxa, &n.taxa),
-                pp: summaries.iter().map(|s| s[j].beta_prop).collect(),
-                node_pp: summaries.iter().map(|s| s[j].node_prop).collect(),
+                pp: vec![summaries.iter().map(|s| s[j].beta_prop).collect(), summaries.iter().map(|s| s[j].node_prop).collect()],
                 rhat: crate::mcmc::rhat(&chains),
                 ess: crate::mcmc::ess(&chains),
             }
@@ -324,7 +323,7 @@ pub fn convergence(runs: &[Fabric], names: &[String]) -> crate::mcmc::Report {
         lh_rhat: crate::mcmc::rhat(&lh),
         lh_ess: crate::mcmc::ess(&lh),
         branches,
-        quantity: "LS_Beta",
+        placed: vec!["β".into(), "Node scalar".into()],
     }
 }
 

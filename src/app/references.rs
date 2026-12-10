@@ -40,7 +40,7 @@ pub const REFERENCES: &str = r#"**Overall design & function space**
 - Macrostrat (macrostrat.org, CC-BY 4.0): geologic timescale names, boundaries and colors, from the International Chronostratigraphic Chart v2024/12.
 
 **Branch-length transforms**
-- **λ:** Pagel, M. (1999) Inferring the historical patterns of biological evolution. *Nature* 401: 877–884.
+- **λ:** Pagel, M. (1999) Inferring the historical patterns of biological evolution. *Nature* 401: 877–884. doi:10.1038/44766
 - **κ:** Pagel, M. (1994) Detecting correlated evolution on phylogenies: a general method for the comparative analysis of discrete characters. *Proc. R. Soc. Lond. B* 255: 37–45.
 - **δ:** Pagel, M. (1997) Inferring evolutionary processes from phylogenies. *Zoologica Scripta* 26: 331–348.
 - **Ornstein–Uhlenbeck:** Hansen, T. F. (1997) Stabilizing selection and the comparative analysis of adaptation. *Evolution* 51: 1341–1351.

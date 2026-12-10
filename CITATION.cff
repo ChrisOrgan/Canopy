@@ -6,8 +6,8 @@ authors:
   - family-names: Organ
     given-names: Chris
     affiliation: Montana State University
-version: 1.10.0
-date-released: 2026-11-07
+version: 1.11.0
+date-released: 2026-12-10
 doi: 10.5281/zenodo.23425860
 identifiers:
   - type: doi
@@ -20,8 +20,8 @@ abstract: >-
   trees, modelled on R's ggtree. It reads Newick, NEXUS, phyloXML and HyPhy
   results; draws layer-based figures with comparative data, PhyloPic
   silhouettes and geologic timescales; summarizes Bayesian tree sets
-  (consensus, MCC, DensiTree, rogue taxa); imports BayesTraits variable-rates
-  and Fabric results; and exports publication-quality PNG, TIFF, SVG and PDF.
+  (consensus, MCC, DensiTree, rogue taxa); imports BayesTraits variable-rates,
+  Fabric and local-transform results; and exports publication-quality PNG, TIFF, SVG and PDF.
 keywords:
   - phylogenetics
   - phylogenetic trees

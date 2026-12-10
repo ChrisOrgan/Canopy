@@ -1,6 +1,7 @@
 //! Tells BayesTraits VarRates outputs apart: the "Node / Branch" field of the RJ
 //! MCMC entries reads "Branch" in variable-rates runs and "LS_Beta" in
-//! Fabric-model runs (both also log "Node" scalars).
+//! Fabric-model runs (both also log "Node" scalars), and "Lambda", "Kappa" or
+//! "Delta" in runs that place these transforms on clades.
 
 use anyhow::{bail, Result};
 
@@ -8,6 +9,8 @@ use anyhow::{bail, Result};
 pub enum RunKind {
     VariableRates,
     Fabric,
+    /// RJ Local Lambda, Kappa and Delta (`transforms`).
+    Transforms,
 }
 
 impl RunKind {
@@ -15,24 +18,34 @@ impl RunKind {
         match self {
             RunKind::VariableRates => "variable rates",
             RunKind::Fabric => "Fabric",
+            RunKind::Transforms => "local transforms",
         }
     }
 }
 
-/// The kind of run a VarRates file comes from: `Some` if it has Branch or
-/// LS_Beta entries, `None` if it only has Node scalars (either kind).
+/// The kind of run a VarRates file comes from: `Some` if it has Branch,
+/// LS_Beta, or Lambda / Kappa / Delta entries, `None` if it only has Node scalars
+/// (variable rates or Fabric).
 pub fn detect(text: &str) -> Result<Option<RunKind>> {
     let mut lines = text.lines();
     // Entries follow the MCMC header (the line with the "Node ID" column).
     if !lines.by_ref().any(|l| l.split('\t').any(|c| c.trim().eq_ignore_ascii_case("Node ID"))) {
         bail!("no RJ MCMC section (\"Node ID\" column) found: is this a BayesTraits VarRates file?");
     }
-    let (mut branch, mut beta) = (false, false);
+    let (mut branch, mut beta, mut node, mut transform) = (false, false, false, false);
     for l in lines {
         for c in l.split('\t').map(str::trim) {
             branch |= c.eq_ignore_ascii_case("Branch");
             beta |= c.eq_ignore_ascii_case("LS_Beta");
+            node |= c.eq_ignore_ascii_case("Node");
+            transform |= crate::transforms::Kind::from_entry(c).is_some();
         }
+    }
+    if transform {
+        if branch || beta || node {
+            bail!("the run combines local transforms (Lambda, Kappa, Delta) with rate scalars or LS_Beta; Canopy can only summarize them from separate runs");
+        }
+        return Ok(Some(RunKind::Transforms));
     }
     match (branch, beta) {
         (true, true) => bail!("the file has both Branch and LS_Beta entries, so it is neither a plain variable-rates nor a Fabric run"),
@@ -124,6 +137,10 @@ mod tests {
         assert_eq!(detect(&fab).unwrap(), Some(RunKind::Fabric));
         assert_eq!(detect(&nodes_only).unwrap(), None);
         assert!(detect(&both).is_err());
+        let delta = format!("{}1\t-1\t1\t2.0\t5\tDelta\t\n", HEAD);
+        let mixed = format!("{}1\t-1\t1\t2.0\t5\tNode\t1\t0.4\t6\tKappa\t\n", HEAD);
+        assert_eq!(detect(&delta).unwrap(), Some(RunKind::Transforms));
+        assert!(detect(&mixed).is_err());
         assert!(detect("not a varrates file").is_err());
     }
 }

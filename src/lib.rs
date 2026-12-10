@@ -30,6 +30,7 @@ pub mod scene;
 pub mod style;
 pub mod tangle;
 pub mod taxonomy;
+pub mod transforms;
 pub mod traversal;
 pub mod tree;
 pub mod update;

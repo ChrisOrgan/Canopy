@@ -1014,7 +1014,7 @@ impl SizeKey {
             .iter()
             .filter_map(|&n| tree.value(n, key).and_then(|v| v.as_f64()).filter(|v| v.is_finite()))
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
-        lo.is_finite().then(|| SizeKey { title: key.to_string(), lo, hi, small, large, mark, color })
+        lo.is_finite().then(|| SizeKey { title: crate::transforms::pp_title(key).unwrap_or_else(|| key.to_string()), lo, hi, small, large, mark, color })
     }
 
     /// Rows of (value, size in pt): smallest, middle and largest, or one when

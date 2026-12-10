@@ -278,6 +278,15 @@ pub struct CanopyApp {
     /// The tabs the variable-rates and Fabric results were imported onto.
     varrates_doc: usize,
     fabric_doc: usize,
+    /// BayesTraits local transforms (λ, κ, δ) on the tab `transforms_doc`.
+    transforms: Option<TransformResults>,
+    transforms_diag: Option<crate::mcmc::Diagnostics>,
+    transforms_doc: usize,
+    transforms_runs: RunFiles<crate::transforms::Transforms>,
+    /// The transform shown on the tree, its palette and whether by its median.
+    transforms_kind: crate::transforms::Kind,
+    transforms_palette: Palette,
+    transforms_median: bool,
     /// The runs behind the variable-rates and Fabric results.
     varrates_runs: RunFiles<crate::varrates::VarRates>,
     fabric_runs: RunFiles<crate::fabric::Fabric>,
@@ -378,6 +387,13 @@ impl CanopyApp {
             varrates_runs: RunFiles::default(),
             fabric_runs: RunFiles::default(),
             fabric: None,
+            transforms: None,
+            transforms_diag: None,
+            transforms_doc: 0,
+            transforms_runs: RunFiles::default(),
+            transforms_kind: crate::transforms::Kind::Delta,
+            transforms_palette: Palette::Viridis,
+            transforms_median: false,
             varrates_palette: Palette::Viridis,
             fabric_palette: Palette::BlueRed,
             varrates_median: false,
@@ -1581,11 +1597,16 @@ impl CanopyApp {
         self.import_bayestraits(crate::bayestraits::RunKind::Fabric);
     }
 
+    fn import_transforms(&mut self) {
+        self.import_bayestraits(crate::bayestraits::RunKind::Transforms);
+    }
+
     /// Read BayesTraits VarRates files and summarize them on the active tree.
     /// Several files are runs of the same analysis: their samples are pooled into
     /// one posterior, with convergence across runs reported (R-hat, ESS, posterior
     /// probabilities per run). The files' entries decide the kind of run
-    /// ("Branch" = variable rates, "LS_Beta" = Fabric); files with only Node
+    /// ("Branch" = variable rates, "LS_Beta" = Fabric, "Lambda", "Kappa" or "Delta"
+    /// = local transforms); files with only Node
     /// scalars are read as the kind `chosen`.
     fn import_bayestraits(&mut self, chosen: crate::bayestraits::RunKind) {
         self.read_bayestraits(chosen, false);
@@ -1639,6 +1660,7 @@ impl CanopyApp {
         let how = match detected {
             Some(RunKind::Fabric) => "Fabric run (LS_Beta entries)",
             Some(RunKind::VariableRates) => "variable-rates run (Branch entries)",
+            Some(RunKind::Transforms) => "local transforms run",
             None => "only Node scalars; read as the chosen kind",
         };
         let label = runs_label(&names);
@@ -1670,6 +1692,22 @@ impl CanopyApp {
                 Ok(runs) => {
                     if self.apply_fabric(RunFiles { names, paths, runs }, doc, Some(how)) && from_diagnostics {
                         if let Some(d) = self.fabric_diag.clone() {
+                            self.show_mcmc(d);
+                        }
+                    }
+                }
+                Err(e) => self.fail(format!("Could not read {}", label), format!("{:#}", e)),
+            },
+            RunKind::Transforms => match texts.iter().map(|t| crate::transforms::parse(t)).collect::<anyhow::Result<Vec<_>>>() {
+                Ok(runs) if diagnostics_only => {
+                    let mut d = crate::transforms::diagnostics(&runs, &names);
+                    d.title = label;
+                    d.add_params(sibling_log_params(&paths));
+                    self.show_mcmc(d);
+                }
+                Ok(runs) => {
+                    if self.apply_transforms(RunFiles { names, paths, runs }, doc, Some(how)) && from_diagnostics {
+                        if let Some(d) = self.transforms_diag.clone() {
                             self.show_mcmc(d);
                         }
                     }
@@ -1743,6 +1781,40 @@ impl CanopyApp {
         true
     }
 
+    /// As `apply_varrates`, for local-transforms runs.
+    fn apply_transforms(&mut self, files: RunFiles<crate::transforms::Transforms>, doc: usize, how: Option<&str>) -> bool {
+        let label = runs_label(&files.names);
+        let tr = match crate::transforms::Transforms::combine(&files.runs) {
+            Ok(t) => t,
+            Err(e) => {
+                self.fail(format!("Could not combine {}", label), format!("{:#}", e));
+                return false;
+            }
+        };
+        let Some(d) = self.docs.get_mut(doc) else { return false };
+        let mut diag = crate::transforms::diagnostics(&files.runs, &files.names);
+        diag.title = label.clone();
+        diag.add_params(sibling_log_params(&files.paths));
+        let mut rows = tr.summarize();
+        d.checkpoint();
+        let warnings = tr.apply(&mut rows, &mut d.tree);
+        let kinds = tr.kinds();
+        let conv = diag.report.as_ref().map(|c| format!("; {}", runs_verdict(c))).unwrap_or_default();
+        let how = how.map(|h| format!(": {} ({})", h, crate::transforms::symbols(&kinds))).unwrap_or_default();
+        self.status = format!("{}{}; {} iterations summarized{}", label, how, tr.iterations.len(), conv);
+        if !kinds.contains(&self.transforms_kind) {
+            self.transforms_kind = kinds.first().copied().unwrap_or(crate::transforms::Kind::Delta);
+        }
+        self.transforms = Some(TransformResults { name: format!("{} ({} iterations)", label, tr.iterations.len()), kinds, rows, warnings });
+        self.transforms_doc = doc;
+        self.settings.show_right_panel |= !how.is_empty();
+        if let Some(old) = self.transforms_diag.replace(diag.clone()) {
+            self.replace_mcmc_tab(&old.title, diag);
+        }
+        self.transforms_runs = files;
+        true
+    }
+
     /// Put `d` in place of the MCMC diagnostics tab titled `old`, if it is open.
     fn replace_mcmc_tab(&mut self, old: &str, d: crate::mcmc::Diagnostics) {
         if let Some(w) = self.mcmc_win.as_mut() {
@@ -1790,7 +1862,7 @@ impl CanopyApp {
         ui.heading("Log Files");
         ui.weak("Drop BayesTraits VarRates or log files on the window (several at once for runs of one analysis), or load them here.");
         ui.horizontal_wrapped(|ui| {
-            load_vr = ui.button("Load VarRates files…").on_hover_text("Variable-rates or Fabric runs of this tree; several files are pooled, with the logs beside them").clicked();
+            load_vr = ui.button("Load VarRates files…").on_hover_text("Variable-rates, Fabric or local-transforms (lambda, kappa, delta) runs of this tree; several files are pooled, with the logs beside them").clicked();
             load_logs = ui.button("Load log files…").on_hover_text("BayesTraits *.Log.txt files; several are compared as runs of one analysis").clicked();
         });
         self.log_file_sections(ui, active);
@@ -1811,6 +1883,10 @@ impl CanopyApp {
         if self.fabric.is_some() && self.fabric_doc == active {
             ui.separator();
             egui::CollapsingHeader::new("Fabric").id_salt("fabric-section").default_open(true).show(ui, |ui| self.fabric_ui(ui));
+        }
+        if self.transforms.is_some() && self.transforms_doc == active {
+            ui.separator();
+            egui::CollapsingHeader::new("Local transforms (λ, κ, δ)").id_salt("transforms-section").default_open(true).show(ui, |ui| self.transforms_ui(ui));
         }
         // Logs (the diagnostics of imported runs open from their section).
         let mut plots = None;
@@ -2137,6 +2213,131 @@ impl CanopyApp {
         }
         if open_diag {
             if let Some(d) = self.fabric_diag.clone() {
+                self.show_mcmc(d);
+            }
+        }
+    }
+
+    /// The local-transforms section of the right panel: the nodes that carried a
+    /// λ, κ or δ, with buttons to plot them and to open the transformed tree.
+    fn transforms_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(TransformResults { name, kinds, rows, warnings }) = &self.transforms else { return };
+        let (header, cells, shown) = crate::transforms::table(rows, kinds);
+        let (mut kind, mut median, mut palette) = (self.transforms_kind, self.transforms_median, self.transforms_palette);
+        let before = (kind, median);
+        let (mut open_diag, mut points, mut scaled, mut select, mut repaint) = (false, false, false, None, false);
+        let mut legend = self.docs.get(self.active).map(|d| d.view.legend_scale).unwrap_or(1.0);
+        let legend_was = legend;
+        ui.push_id("transforms-section", |ui| {
+            ui.strong(name.as_str());
+            ui.small("Each row is a node where the runs placed a transform, which rescales the branches of that node's clade (not the branch leading to it). PP: posterior probability (proportion of iterations) of the transform at that node. Mean, Median and 95% HPD: its value over the iterations with one.");
+            for k in kinds {
+                ui.small(k.meaning());
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.small("Reference: Pagel, M. (1999) Inferring the historical patterns of biological evolution. Nature 401: 877–884.");
+                ui.hyperlink_to(egui::RichText::new("doi:10.1038/44766").small(), "https://doi.org/10.1038/44766");
+            });
+            if ui.button("MCMC Diagnostics…").on_hover_text("Convergence and posterior plots for these runs: R-hat, ESS, density and box plots of every parameter").clicked() {
+                open_diag = true;
+            }
+            for w in warnings {
+                ui.colored_label(Color32::from_rgb(198, 40, 40), w);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Palette");
+                repaint = panels::palette_combo(ui, "transforms_palette", &mut palette);
+                ui.add(egui::Slider::new(&mut legend, 0.25..=4.0).text("legend size"));
+                ui.label("Plot");
+                if kinds.len() > 1 {
+                    for &k in kinds {
+                        ui.selectable_value(&mut kind, k, k.symbol());
+                    }
+                    ui.separator();
+                }
+                ui.selectable_value(&mut median, false, "Mean");
+                ui.selectable_value(&mut median, true, "Median");
+                points = ui.button(format!("Show {} at nodes", kind.symbol())).on_hover_text("Points at the nodes where it was placed, colored by its value and sized by its posterior probability; set the minimum posterior in the layer panel").clicked();
+                let what = if median { "median" } else { "mean" };
+                scaled = ui.button(format!("Open {} transformed tree", what)).on_hover_text(format!("New tab: each branch at the {} of its transformed lengths over the sample", what)).clicked();
+                if ui.button("Copy table").on_hover_text("Tab-separated").clicked() {
+                    ui.ctx().copy_text(io::data::table_to_text(&header, &cells, b'\t'));
+                }
+                if ui.button("Save CSV…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("local_transforms.csv").save_file() {
+                        let _ = std::fs::write(path, io::data::table_to_text(&header, &cells, b','));
+                    }
+                }
+            });
+            egui::ScrollArea::both().max_height(380.0).show(ui, |ui| {
+                egui::Grid::new("transforms").striped(true).show(ui, |ui| {
+                    let tid = egui::Id::new("transforms");
+                    table::headers(ui, tid, &header);
+                    ui.end_row();
+                    for k in table::order(ui, tid, &cells) {
+                        for (i, c) in cells[k].iter().enumerate() {
+                            match rows[shown[k]].tree_node {
+                                Some(n) if i == 0 => {
+                                    if ui.link(c).on_hover_text("Select in the tree").clicked() {
+                                        select = Some(n);
+                                    }
+                                }
+                                _ => {
+                                    ui.label(c);
+                                }
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        (self.transforms_kind, self.transforms_median, self.transforms_palette) = (kind, median, palette);
+        let auto_phylopic = self.settings.auto_phylopic;
+        let mut opened = None;
+        if let Some(d) = self.doc() {
+            if let Some(n) = select {
+                d.selection.clear();
+                d.selection.insert(n);
+            }
+            if legend != legend_was {
+                d.view.legend_scale = legend;
+            }
+            // One layer for the transforms: λ and κ can sit on the same node.
+            let at = d.layers.iter().position(|e| crate::transforms::is_node_layer(&e.layer));
+            if points || (at.is_some() && (repaint || (kind, median) != before)) {
+                let mut l = crate::transforms::node_layer(kind, median, 0.1);
+                if let Layer::NodePoints(s) = &mut l {
+                    s.palette = palette;
+                    // Keep the sizes, shape and minimum posterior set in the layer panel.
+                    if let Some(Layer::NodePoints(old)) = at.map(|i| &d.layers[i].layer) {
+                        (s.size, s.size_min, s.shape, s.reverse_palette) = (old.size, old.size_min, old.shape, old.reverse_palette);
+                        s.filter = old.filter.as_ref().and_then(|f| s.filter.clone().map(|(k, _)| (k, f.1)));
+                    }
+                }
+                match at {
+                    Some(i) => {
+                        d.checkpoint();
+                        d.layers[i].layer = l;
+                        d.selected_layer = Some(i);
+                    }
+                    None => {
+                        d.add_layer(l);
+                    }
+                }
+            }
+            if scaled {
+                let t = crate::transforms::transformed_tree(&d.tree, median);
+                let mut nd = Document::new(&format!("{} – {} transformed", d.name, if median { "median" } else { "mean" }), t, auto_phylopic);
+                nd.view.layout = d.view.layout.clone();
+                opened = Some(nd);
+            }
+        }
+        if let Some(nd) = opened {
+            self.add_doc(nd);
+        }
+        if open_diag {
+            if let Some(d) = self.transforms_diag.clone() {
                 self.show_mcmc(d);
             }
         }
@@ -3591,6 +3792,10 @@ impl CanopyApp {
                     ui.close_menu();
                     self.import_fabric();
                 }
+                if ui.button("Import BayesTraits local transforms…").on_hover_text("Read a *.VarRates.txt file from a run with RJ Local Lambda, Kappa or Delta and summarize the transforms at each node of this tree").clicked() {
+                    ui.close_menu();
+                    self.import_transforms();
+                }
                 if ui.button("Import fossil ranges…").on_hover_text("Read Species,minimum_age,maximum_age (comma- or tab-delimited) and draw each taxon's fossil range as a wide bar").clicked() {
                     ui.close_menu();
                     self.import_fossil_ranges();
@@ -3600,7 +3805,7 @@ impl CanopyApp {
                     // Opened with a tab for each set of imported runs (none: it offers to load logs).
                     let w = self.mcmc_win.get_or_insert_with(McmcWindow::new);
                     w.open = true;
-                    for d in [self.varrates_diag.clone(), self.fabric_diag.clone()].into_iter().flatten() {
+                    for d in [self.varrates_diag.clone(), self.fabric_diag.clone(), self.transforms_diag.clone()].into_iter().flatten() {
                         if !w.tabs.iter().any(|t| t.title == d.title) {
                             w.show(d);
                         }
@@ -4530,7 +4735,7 @@ impl CanopyApp {
                 if let Some((_, scene)) = &w.plot {
                     canvas::paint_scene(&painter, scene, resp.rect.min, textures, pics);
                 }
-                // Scalars across runs (variable rates, Fabric).
+                // What the runs placed, compared across them.
                 if let Some(r) = &d.report {
                     ui.add_space(6.0);
                     report_ui(ui, r, "mcmc-report");
@@ -4631,6 +4836,8 @@ enum Unload {
     VarRatesRun(usize),
     Fabric,
     FabricRun(usize),
+    Transforms,
+    TransformsRun(usize),
     /// An MCMC diagnostics tab of log files.
     Mcmc(usize),
     /// One run (log file) of an MCMC diagnostics tab.
@@ -4672,6 +4879,11 @@ impl CanopyApp {
             out.push((Unload::Fabric, "Fabric", name.clone(), format!("{} branches summarized{}", rows.len(), tab(self.fabric_doc)), false));
             runs(&mut out, &self.fabric_runs.names, Unload::FabricRun);
         }
+        if let Some(t) = &self.transforms {
+            let nodes = t.rows.iter().filter(|r| r.any()).count();
+            out.push((Unload::Transforms, "Local transforms", t.name.clone(), format!("{} on {}{}", crate::transforms::symbols(&t.kinds), count(nodes, "node", "nodes"), tab(self.transforms_doc)), false));
+            runs(&mut out, &self.transforms_runs.names, Unload::TransformsRun);
+        }
         if let Some(w) = &self.mcmc_win {
             for (i, d) in w.tabs.iter().enumerate() {
                 // Diagnostics of the imported runs go with them (rows above).
@@ -4690,9 +4902,9 @@ impl CanopyApp {
         out
     }
 
-    /// Whether an MCMC diagnostics tab belongs to the imported variable-rates or Fabric runs.
+    /// Whether an MCMC diagnostics tab belongs to imported runs (variable rates, Fabric or local transforms).
     fn is_imported_diag(&self, title: &str) -> bool {
-        [&self.varrates_diag, &self.fabric_diag].iter().any(|d| d.as_ref().map(|d| d.title == title).unwrap_or(false))
+        [&self.varrates_diag, &self.fabric_diag, &self.transforms_diag].iter().any(|d| d.as_ref().map(|d| d.title == title).unwrap_or(false))
     }
 
     /// The Loaded files list: each support file with a button to unload it (and
@@ -4742,6 +4954,15 @@ impl CanopyApp {
         self.fabric = None;
         self.fabric_runs = RunFiles::default();
         if let Some(d) = self.fabric_diag.take() {
+            self.close_mcmc_tab(&d.title);
+        }
+    }
+
+    /// Drop the local-transforms results and their MCMC diagnostics tab.
+    fn unload_transforms(&mut self) {
+        self.transforms = None;
+        self.transforms_runs = RunFiles::default();
+        if let Some(d) = self.transforms_diag.take() {
             self.close_mcmc_tab(&d.title);
         }
     }
@@ -4797,6 +5018,18 @@ impl CanopyApp {
             Unload::Fabric => {
                 self.unload_fabric();
                 self.status = format!("Unloaded the Fabric results ({})", KEPT);
+            }
+            Unload::Transforms => {
+                self.unload_transforms();
+                self.status = format!("Unloaded the local transforms ({})", KEPT);
+            }
+            Unload::TransformsRun(i) => {
+                let name = self.transforms_runs.names.get(i).cloned().unwrap_or_default();
+                let mut rest = std::mem::take(&mut self.transforms_runs);
+                rest.remove(i);
+                if self.apply_transforms(rest, self.transforms_doc, None) {
+                    self.status = format!("Unloaded {}; {}", name, self.status);
+                }
             }
             Unload::VarRatesRun(i) => {
                 let name = self.varrates_runs.names.get(i).cloned().unwrap_or_default();
@@ -4857,7 +5090,22 @@ impl CanopyApp {
                 self.fabric_doc -= 1;
             }
         }
+        if self.transforms.is_some() {
+            if self.transforms_doc == i {
+                self.unload_transforms();
+            } else if self.transforms_doc > i {
+                self.transforms_doc -= 1;
+            }
+        }
     }
+}
+
+/// The summary of local-transforms runs shown in the right panel.
+struct TransformResults {
+    name: String,
+    kinds: Vec<crate::transforms::Kind>,
+    rows: Vec<crate::transforms::NodeTransforms>,
+    warnings: Vec<String>,
 }
 
 /// BayesTraits runs read from VarRates files (name, path and parsed run each),

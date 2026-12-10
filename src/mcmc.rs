@@ -202,10 +202,8 @@ pub struct BranchCheck {
     pub n_taxa: usize,
     /// The species name when the node is a single tip (empty otherwise).
     pub tip: String,
-    /// Per run: posterior probability of the branch's scalar (variable rates) or β (Fabric).
-    pub pp: Vec<f64>,
-    /// Per run: posterior probability of a node scalar at this node.
-    pub node_pp: Vec<f64>,
+    /// For each entry of `Report::placed`, its posterior probability here in each run.
+    pub pp: Vec<Vec<f64>>,
     pub rhat: f64,
     pub ess: f64,
 }
@@ -218,19 +216,20 @@ pub struct Report {
     pub lh_rhat: f64,
     pub lh_ess: f64,
     pub branches: Vec<BranchCheck>,
-    /// Name of the per-branch quantity ("rate scalar" or "LS_Beta").
-    pub quantity: &'static str,
+    /// What the runs place on branches or nodes: "Branch scalar" or "β", then
+    /// "Node scalar"; or the local transforms "λ", "κ", "δ".
+    pub placed: Vec<String>,
 }
 
 impl Report {
     /// Average standard deviation of the posterior probabilities across runs
-    /// (branch scalars or β, and node scalars), over those reaching 0.1 in some
+    /// (of everything in `placed`), over those reaching 0.1 in some
     /// run, as MrBayes' ASDSF does for clades; and the largest difference.
     pub fn asd_pp(&self) -> (f64, f64) {
         let mut sds = Vec::new();
         let mut max_diff: f64 = 0.0;
         for b in &self.branches {
-            for v in [&b.pp, &b.node_pp] {
+            for v in &b.pp {
                 let hi = v.iter().cloned().fold(0.0, f64::max);
                 let lo = v.iter().cloned().fold(1.0, f64::min);
                 max_diff = max_diff.max(hi - lo);
@@ -264,22 +263,21 @@ impl Report {
     /// diagnostics' parameter table).
     pub fn table(&self) -> (Vec<String>, Vec<Vec<String>>) {
         let k = self.runs.len();
-        let what = if self.quantity == "LS_Beta" { "β" } else { "Branch scalar" };
         let mut header = vec!["Node".to_string(), "Taxa".to_string(), "Tip".to_string()];
-        header.extend((1..=k).map(|i| format!("{} PP run {}", what, i)));
-        header.push(format!("{} PP SD", what));
-        header.extend((1..=k).map(|i| format!("Node scalar PP run {}", i)));
-        header.push("Node scalar PP SD".to_string());
+        for what in &self.placed {
+            header.extend((1..=k).map(|i| format!("{} PP run {}", what, i)));
+            header.push(format!("{} PP SD", what));
+        }
         let f = |x: f64, d: usize| if x.is_finite() { crate::tree::format_num(x, d) } else { "—".into() };
         let rows = self
             .branches
             .iter()
             .map(|b| {
                 let mut r = vec![b.id.to_string(), b.n_taxa.to_string(), b.tip.clone()];
-                r.extend(b.pp.iter().map(|x| f(*x, 3)));
-                r.push(f(sd(&b.pp), 3));
-                r.extend(b.node_pp.iter().map(|x| f(*x, 3)));
-                r.push(f(sd(&b.node_pp), 3));
+                for pp in &b.pp {
+                    r.extend(pp.iter().map(|x| f(*x, 3)));
+                    r.push(f(sd(pp), 3));
+                }
                 r
             })
             .collect();

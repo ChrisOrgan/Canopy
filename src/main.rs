@@ -48,6 +48,13 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if args.first().map(|a| a == "transforms").unwrap_or(false) {
+        if let Err(e) = canopy::cli::bayestraits(&args[1..], canopy::bayestraits::RunKind::Transforms) {
+            eprintln!("error: {:#}", e);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.first().map(|a| a == "varrates").unwrap_or(false) {
         if let Err(e) = canopy::cli::bayestraits(&args[1..], canopy::bayestraits::RunKind::VariableRates) {
             eprintln!("error: {:#}", e);

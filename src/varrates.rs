@@ -75,7 +75,25 @@ pub struct BranchRate {
     pub tree_node: Option<NodeId>,
 }
 
+/// What the BayesTraits VarRates files share: taxa, nodes, entries per iteration
+/// and log-likelihoods.
+pub(crate) type Parsed<E> = (Vec<String>, Vec<VrNode>, Vec<Vec<E>>, Vec<f64>);
+
 pub fn parse(text: &str) -> Result<VarRates> {
+    let (taxa, nodes, iterations, lh) = parse_entries(text, |node, value, kind| {
+        let kind = match kind.to_ascii_lowercase().as_str() {
+            "node" => Kind::Node,
+            "branch" => Kind::Branch,
+            other => bail!("expected Node or Branch, found '{}'", other),
+        };
+        Ok(Scalar { node, value, kind })
+    })?;
+    Ok(VarRates { taxa, nodes, iterations, lh })
+}
+
+/// Read a VarRates file, making each RJ MCMC entry from its node, value and kind
+/// (the "Node / Branch" field).
+pub(crate) fn parse_entries<E>(text: &str, entry: impl Fn(usize, f64, &str) -> Result<E>) -> Result<Parsed<E>> {
     let mut lines = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty());
     let mut next = |what: &str| lines.next().with_context(|| format!("file ended while reading {}", what));
     let ntaxa: usize = next("the taxon count")?.trim().parse().context("first line should be the number of taxa")?;
@@ -121,12 +139,7 @@ pub fn parse(text: &str) -> Result<VarRates> {
         while k + 3 < f.len() + 1 && k < f.len() && !f[k].is_empty() {
             let node: usize = f[k].parse().with_context(|| format!("bad Node ID '{}'", f[k]))?;
             let value: f64 = f.get(k + 1).unwrap_or(&"").parse().with_context(|| format!("bad scaler for node {}", node))?;
-            let kind = match f.get(k + 3).copied().unwrap_or("").to_ascii_lowercase().as_str() {
-                "node" => Kind::Node,
-                "branch" => Kind::Branch,
-                other => bail!("expected Node or Branch, found '{}'", other),
-            };
-            row.push(Scalar { node, value, kind });
+            row.push(entry(node, value, f.get(k + 3).copied().unwrap_or(""))?);
             k += 4;
         }
         iterations.push(row);
@@ -134,7 +147,7 @@ pub fn parse(text: &str) -> Result<VarRates> {
     if iterations.is_empty() {
         bail!("no MCMC iterations found");
     }
-    Ok(VarRates { taxa, nodes, iterations, lh })
+    Ok((taxa, nodes, iterations, lh))
 }
 
 impl VarRates {
@@ -224,20 +237,17 @@ impl VarRates {
     /// Returns warnings (unmatched nodes, branch-length mismatches).
     pub fn apply(&self, rates: &mut [BranchRate], tree: &mut Tree) -> Vec<String> {
         let mut warnings = Vec::new();
-        let tips: HashMap<String, NodeId> = tree.tips().into_iter().map(|t| (norm(tree.label(t)), t)).collect();
+        let tips = tips_by_name(tree);
         let by_id: HashMap<usize, &VrNode> = self.nodes.iter().map(|n| (n.id, n)).collect();
         for r in rates.iter_mut() {
             let n = by_id[&r.id];
-            let ids: Option<Vec<NodeId>> = n.taxa.iter().map(|&i| self.taxa.get(i).and_then(|name| tips.get(&norm(name)).copied())).collect();
-            let Some(ids) = ids else {
-                warnings.push(format!("node {}: some of its species are not in the tree", r.id));
-                continue;
+            let m = match find_node(tree, &tips, &self.taxa, &n.taxa) {
+                Ok(m) => m,
+                Err(e) => {
+                    warnings.push(format!("node {}: {}", r.id, e));
+                    continue;
+                }
             };
-            let Some(m) = tree.mrca(&ids) else { continue };
-            if tree.tips_below(m).len() != ids.len() {
-                warnings.push(format!("node {}: its species do not form a clade in this tree", r.id));
-                continue;
-            }
             r.tree_node = Some(m);
             if r.is_root {
                 continue;
@@ -283,7 +293,7 @@ pub(crate) fn mean_or_one(v: &[f64]) -> f64 {
     }
 }
 
-fn median_of(v: &[f64]) -> Option<f64> {
+pub(crate) fn median_of(v: &[f64]) -> Option<f64> {
     if v.is_empty() {
         return None;
     }
@@ -297,6 +307,21 @@ fn norm(s: &str) -> String {
     s.trim().replace(' ', "_").to_ascii_lowercase()
 }
 
+/// The tips of `tree` by normalized name.
+pub(crate) fn tips_by_name(tree: &Tree) -> HashMap<String, NodeId> {
+    tree.tips().into_iter().map(|t| (norm(tree.label(t)), t)).collect()
+}
+
+/// The node of `tree` whose clade holds exactly the species `taxa` (indices into `names`).
+pub(crate) fn find_node(tree: &Tree, tips: &HashMap<String, NodeId>, names: &[String], taxa: &BTreeSet<usize>) -> std::result::Result<NodeId, &'static str> {
+    let ids: Option<Vec<NodeId>> = taxa.iter().map(|&i| names.get(i).and_then(|name| tips.get(&norm(name)).copied())).collect();
+    let ids = ids.ok_or("some of its species are not in the tree")?;
+    let m = tree.mrca(&ids).ok_or("its species have no common ancestor in this tree")?;
+    if tree.tips_below(m).len() != ids.len() {
+        return Err("its species do not form a clade in this tree");
+    }
+    Ok(m)
+}
 
 /// MCMC diagnostics of one or more runs (named `names`): the log-likelihood and
 /// each branch's rate scalar per run (the root, never rescaled, left out), plus the
@@ -342,8 +367,7 @@ pub fn convergence(runs: &[VarRates], names: &[String]) -> crate::mcmc::Report {
                 id: n.id,
                 n_taxa: n.taxa.len(),
                 tip: tip_name(&runs[0].taxa, &n.taxa),
-                pp: summaries.iter().map(|s| s[j].branch_pp).collect(),
-                node_pp: summaries.iter().map(|s| s[j].node_pp).collect(),
+                pp: vec![summaries.iter().map(|s| s[j].branch_pp).collect(), summaries.iter().map(|s| s[j].node_pp).collect()],
                 rhat: crate::mcmc::rhat(&chains),
                 ess: crate::mcmc::ess(&chains),
             }
@@ -354,7 +378,7 @@ pub fn convergence(runs: &[VarRates], names: &[String]) -> crate::mcmc::Report {
         lh_rhat: crate::mcmc::rhat(&lh),
         lh_ess: crate::mcmc::ess(&lh),
         branches,
-        quantity: "rate scalar",
+        placed: vec!["Branch scalar".into(), "Node scalar".into()],
     }
 }
 

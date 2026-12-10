@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const USAGE: &str = "usage: canopy export TREE OUT.(png|tif|svg|pdf|gif) [--layout NAME] [--width IN] [--height IN] [--dpi N] \
-[--data TABLE] [--color-by COL] [--point-offset PT] [--heatmap COLS] [--bars COL] [--phylopic] [--cladogram] [--align] [--title TEXT] [--title-size PT] [--fossils RANGES.csv] [--clade-label TIP1,TIP2=TEXT] [--clade-gradient HEX] [--clade-phylopic TAXON] [--width-by COL] [--width-max PT] [--background HEX] [--tips SIDE] [--open-angle DEG] \
+[--data TABLE] [--color-by COL] [--point-offset PT] [--heatmap COLS] [--bars COL] [--phylopic] [--cladogram] [--align] [--title TEXT] [--title-size PT] [--fossils RANGES.csv] [--clade-label TIP1,TIP2=TEXT] [--clade-gradient HEX] [--clade-phylopic TAXON] [--transforms VARRATES.txt [--transforms-kind lambda|kappa|delta] [--transforms-min PP]] [--width-by COL] [--width-max PT] [--background HEX] [--tips SIDE] [--open-angle DEG] \
 [--mcc | --consensus P] [--burnin F] [--densitree] [--densitree-n N] [--geoscale] [--geoscale-ages] [--fps N] [--every N] (a .gif steps through every tree of a tree set)";
 
 /// `canopy check-names TREE`: check tip names against the Open Tree of Life
@@ -193,6 +193,21 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         doc.layers.push(LayerEntry::new(l));
     }
+    // Node points for a local transform (λ, κ or δ; the first in the file unless
+    // chosen) of a BayesTraits run.
+    if let Some(f) = opt.get("transforms") {
+        let tr = crate::transforms::parse(&std::fs::read_to_string(f)?)?;
+        let min_pp = opt.get("transforms-min").map(|v| v.parse()).transpose()?.unwrap_or(0.1);
+        for w in tr.apply(&mut tr.summarize(), &mut doc.tree) {
+            eprintln!("warning: {}", w);
+        }
+        let kinds = tr.kinds();
+        let kind = match opt.get("transforms-kind") {
+            Some(k) => crate::transforms::Kind::from_entry(k).filter(|k| kinds.contains(k)).ok_or_else(|| anyhow!("--transforms-kind {}: the run has {}", k, crate::transforms::symbols(&kinds)))?,
+            None => *kinds.first().ok_or_else(|| anyhow!("{} has no local transforms", f))?,
+        };
+        doc.layers.push(LayerEntry::new(crate::transforms::node_layer(kind, false, min_pp)));
+    }
     // Branch widths by a trait (internal branches need values, e.g. reconstructed).
     if let Some(col) = opt.get("width-by") {
         // Values at internal nodes: ML ancestral states of a numeric column.
@@ -344,17 +359,24 @@ fn write_plot(out: &str, width: f32, build: &dyn Fn(f32, f32, f32) -> crate::sce
     Ok(())
 }
 
-/// `canopy varrates TREE FILE..` / `canopy fabric TREE FILE..`: per-branch summary
+/// `canopy varrates TREE FILE..` / `canopy fabric TREE FILE..` / `canopy transforms
+/// TREE FILE..`: per-branch (transforms: per-node) summary
 /// of a BayesTraits run as a tab-separated table. Several files are runs of the
 /// same analysis: their samples are pooled, and convergence across runs is
 /// reported first (R-hat, ESS, posterior probabilities per run). The file's entries decide the
-/// summary ("Branch" = variable rates, "LS_Beta" = Fabric); a file with only
+/// summary ("Branch" = variable rates, "LS_Beta" = Fabric, "Lambda" / "Kappa" /
+/// "Delta" = local transforms); a file with only
 /// Node scalars is read as the command's kind.
 pub fn bayestraits(args: &[String], chosen: crate::bayestraits::RunKind) -> Result<()> {
     use crate::bayestraits::RunKind;
-    let [tree_path, paths @ ..] = args else { bail!("usage: canopy {} TREE VARRATES.txt [MORE RUNS..]", if chosen == RunKind::Fabric { "fabric" } else { "varrates" }) };
+    let command = match chosen {
+        RunKind::VariableRates => "varrates",
+        RunKind::Fabric => "fabric",
+        RunKind::Transforms => "transforms",
+    };
+    let [tree_path, paths @ ..] = args else { bail!("usage: canopy {} TREE VARRATES.txt [MORE RUNS..]", command) };
     if paths.is_empty() {
-        bail!("usage: canopy {} TREE VARRATES.txt [MORE RUNS..]", if chosen == RunKind::Fabric { "fabric" } else { "varrates" });
+        bail!("usage: canopy {} TREE VARRATES.txt [MORE RUNS..]", command);
     }
     let mut tree = io::read_trees(tree_path.as_ref())?.remove(0);
     let texts: Vec<String> = paths.iter().map(std::fs::read_to_string).collect::<std::io::Result<_>>()?;
@@ -403,6 +425,19 @@ pub fn bayestraits(args: &[String], chosen: crate::bayestraits::RunKind) -> Resu
                 eprintln!("warning: {}", w);
             }
             crate::fabric::table(&rows)
+        }
+        RunKind::Transforms => {
+            let runs: Vec<crate::transforms::Transforms> = texts.iter().map(|t| crate::transforms::parse(t)).collect::<Result<_>>()?;
+            if runs.len() > 1 {
+                report(crate::transforms::convergence(&runs, &names));
+            }
+            let tr = crate::transforms::Transforms::combine(&runs)?;
+            let mut rows = tr.summarize();
+            for w in tr.apply(&mut rows, &mut tree) {
+                eprintln!("warning: {}", w);
+            }
+            let (header, cells, _) = crate::transforms::table(&rows, &tr.kinds());
+            (header, cells)
         }
     };
     print!("{}", io::data::table_to_text(&header, &cells, b'\t'));
